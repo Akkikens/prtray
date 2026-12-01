@@ -12,6 +12,8 @@ cask "prtray" do
   app "PRTray.app"
 
   zap trash: [
+    "~/Library/Caches/com.akkikens.prtray",
+    "~/Library/HTTPStorages/com.akkikens.prtray",
     "~/Library/Preferences/com.akkikens.prtray.plist",
   ]
 end

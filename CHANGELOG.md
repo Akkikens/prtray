@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+- "Mark all as read" is now "Mark these as read": it marks only the unread threads the Inbox lists. It used to mark every notification on your GitHub account read, including ones PRTray never showed.
+- Signing out, signing in or changing the owner filter can no longer leave the previous results on screen, and no longer sets off a burst of "Review requested" alerts for PRs that only came into view.
+- A new reply from a person on a mention you have not read yet is announced.
+- The menu bar shows "!" when GitHub cannot be reached or the token was rejected, instead of looking like an empty inbox.
+- PR rows show the repo, failing CI, conflicts, the author on other people's PRs, and age.
+- Signed out, the tray starts with Sign in and an option to try sample data.
+- New Preferences submenu for notifications, launch at login, the global shortcut (which can now be turned off) and the refresh interval. Blocked notifications link to System Settings.
+- Settings shows what will be saved, accepts @names and github.com URLs, and has a Cancel button. Saving refreshes once.
+- Sign-in window confirms the copied code, explains the requested scopes and shows when you are signed in.
+- Shorter error messages, with a Sign in again button when the token was rejected.
+- Fixed a possible crash when two refreshes overlapped, and avatars disappearing after Demo mode.
+
 ## 1.1.1
 - Returned to you: a reviewer who asked for changes and then came back with a plain comment review (which clears your re-request) now puts the PR back in Returned, as long as you have not pushed since. Merging main into your branch no longer counts as a push.
 

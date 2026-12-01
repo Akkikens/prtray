@@ -30,6 +30,12 @@ AUTH=(-allowProvisioningUpdates
       -authenticationKeyID "$ASC_KEY_ID"
       -authenticationKeyIssuerID "$ASC_ISSUER_ID")
 
+# The cask downloads from the v<version> release, so say so early when HEAD is not that tag.
+VERSION="$(sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)"
+if [ "$(git describe --tags --exact-match 2>/dev/null || true)" != "v$VERSION" ]; then
+  echo "warning: HEAD is not tagged v$VERSION. Tag it before publishing the release and the cask." >&2
+fi
+
 echo "==> xcodegen"
 xcodegen generate
 
