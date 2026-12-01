@@ -3,6 +3,13 @@ options:
   bundleIdPrefix: com.akkikens
   deploymentTarget:
     macOS: "14.0"
+# MAS is a Release build for a possible Mac App Store submission: sandboxed, and compiled
+# without the `gh auth token` fallback and the GitHub Releases update check (the MAS flag).
+# The direct download (scripts/release.sh) keeps using Release.
+configs:
+  Debug: debug
+  Release: release
+  MAS: release
 targets:
   PRTray:
     type: application
@@ -16,7 +23,9 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         LSApplicationCategoryType: public.app-category.developer-tools
-        NSHumanReadableCopyright: "Copyright (c) 2026 Akshay Kalapgar. MIT License."
+        NSHumanReadableCopyright: "Copyright © 2026 Akshay Kalapgar"
+        # Only system HTTPS is used, so there is no export compliance question on upload.
+        ITSAppUsesNonExemptEncryption: false
         # Client ID of the GitHub OAuth App (device flow enabled). Not a secret.
         GitHubClientID: Ov23liWAoBwOVoyIZdQ7
     settings:
@@ -30,6 +39,10 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         MARKETING_VERSION: "1.1.1"
         CURRENT_PROJECT_VERSION: "3"
+      configs:
+        MAS:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: MAS
+          CODE_SIGN_ENTITLEMENTS: packaging/PRTray-MAS.entitlements
     scheme:
       testTargets: [PRTrayTests]
   # Logic-only tests: compiles the pure model code directly, no app host to launch.
