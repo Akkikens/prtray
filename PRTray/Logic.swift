@@ -11,7 +11,8 @@ enum Filters {
     }
 
     private static let separators: Set<Character> = [",", ";", "\n", "\t", " "]
-    private static let loginChars = Set("abcdefghijklmnopqrstuvwxyz0123456789-")
+    /// The underscore is for Enterprise Managed Users, whose logins end in "_shortcode".
+    private static let loginChars = Set("abcdefghijklmnopqrstuvwxyz0123456789-_")
     private static let repoChars = Set("abcdefghijklmnopqrstuvwxyz0123456789-_.")
 
     /// Lowercases and strips what people naturally paste: a leading "@", a github.com URL prefix,

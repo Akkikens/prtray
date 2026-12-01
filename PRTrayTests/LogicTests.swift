@@ -26,6 +26,11 @@ final class FiltersTests: XCTestCase {
         XCTAssertEqual(r.skipped, ["acme\"x", "is:open"])
     }
 
+    func testManagedUserLoginsWithAnUnderscoreAreKept() {
+        XCTAssertEqual(Filters.owners("mona_acme").kept, ["mona_acme"])
+        XCTAssertEqual(Filters.pinned("mona_acme/web").kept, ["mona_acme/web"])
+    }
+
     func testEmptyInput() {
         XCTAssertEqual(Filters.pinned("  , ;"), Filters.Result())
         XCTAssertEqual(Filters.owners(""), Filters.Result())

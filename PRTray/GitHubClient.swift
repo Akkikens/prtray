@@ -10,7 +10,8 @@ final class GitHubClient {
 
     enum TokenSource { case keychain, gh }
 
-    func resetToken() { token = nil; source = nil }
+    /// Also forgets who the viewer is: the next account's own comments must be the ones hidden.
+    func resetToken() { token = nil; source = nil; viewer = nil }
     private var source: TokenSource?
 
     var usingGH: Bool { source == .gh }
@@ -34,7 +35,7 @@ final class GitHubClient {
     private func rejected(_ used: String) {
         guard used == token else { return }
         if source == .keychain, Keychain.read() == used { Keychain.delete() }
-        token = nil; source = nil
+        token = nil; source = nil; viewer = nil
     }
 
     /// Login of the authenticated user (for the "Sign out (@login)" row).
