@@ -63,6 +63,16 @@ final class ReturnedRuleTests: XCTestCase {
         XCTAssertEqual(ReturnedRule.returnedAt(reviews: reviews, prAuthor: "me"), t("2026-10-27T12:00:00Z"))
     }
 
+    // When the review or commit window is cut off (only the last 30 reviews and 10 commits are
+    // fetched) the rule cannot compare, and it errs towards showing the PR as returned.
+    func testUnknownReviewOrCommitTimeCountsAsReturned() {
+        let at = t("2026-10-26T12:00:00Z")
+        XCTAssertTrue(ReturnedRule.isReturned(decision: "CHANGES_REQUESTED", pendingRequests: 0, returnedAt: nil, lastCommitAt: at))
+        XCTAssertTrue(ReturnedRule.isReturned(decision: "CHANGES_REQUESTED", pendingRequests: 0, returnedAt: at, lastCommitAt: nil))
+        XCTAssertNil(ReturnedRule.lastCommitAt([commit("2026-10-26T12:00:00Z", merge: true)]))
+        XCTAssertFalse(ReturnedRule.isReturned(decision: "CHANGES_REQUESTED", pendingRequests: 2, returnedAt: nil, lastCommitAt: nil))
+    }
+
     func testNotChangesRequestedIsNotReturned() {
         XCTAssertFalse(ReturnedRule.isReturned(decision: "REVIEW_REQUIRED", pendingRequests: 0, returnedAt: nil, lastCommitAt: nil))
     }

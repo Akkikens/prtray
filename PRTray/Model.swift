@@ -47,6 +47,14 @@ enum SectionID: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Sections that list other people's PRs name the author in each row.
+    var showsAuthor: Bool {
+        switch self {
+        case .review, .waitingAuthor, .merging: return true
+        default: return false
+        }
+    }
+
     /// The GitHub search behind the "See all" row.
     func searchQuery(owners: [String] = []) -> String {
         base + owners.map { " user:\($0)" }.joined()
@@ -59,7 +67,7 @@ enum SectionID: String, CaseIterable, Identifiable {
         case .approved: return "is:pr is:open author:@me archived:false draft:false review:approved"
         case .waitingReviewers: return "is:pr is:open author:@me archived:false draft:false -review:approved"
         case .drafts: return "is:pr is:open author:@me archived:false draft:true"
-        case .merging: return "is:pr involves:@me is:merged merged:>=\(GitHubClient.mergedSince) sort:updated-desc"
+        case .merging: return "is:pr involves:@me is:merged merged:>=\(Parse.mergedSince()) sort:updated-desc"
         case .waitingAuthor: return "is:pr is:open reviewed-by:@me -author:@me archived:false sort:updated-desc"
         }
     }
@@ -93,6 +101,27 @@ enum LoadError: Error, LocalizedError {
         case .unauthorized: return "GitHub rejected the token. Please sign in again."
         case .offline(let m): return "Can't reach GitHub: \(m)"
         case .api(let m): return "GitHub: \(m)"
+        }
+    }
+
+    /// Short, plain text for a menu row. `errorDescription` keeps the raw detail.
+    var userMessage: String {
+        switch self {
+        case .noToken: return "Sign in with GitHub to see your pull requests."
+        case .unauthorized: return "GitHub rejected the token. Please sign in again."
+        case .offline: return "Can't reach GitHub. Showing the last results."
+        case .api(let m):
+            if m.lowercased().contains("rate limit") { return "GitHub rate limit reached. PRTray will retry shortly." }
+            if m.hasPrefix("HTTP 5") { return "GitHub is having trouble. PRTray will retry shortly." }
+            return "GitHub: " + RowText.truncate(m, 60)
+        }
+    }
+
+    /// The fix is to sign in, so the menu offers that as a button.
+    var needsSignIn: Bool {
+        switch self {
+        case .noToken, .unauthorized: return true
+        default: return false
         }
     }
 }

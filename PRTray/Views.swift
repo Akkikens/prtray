@@ -1,78 +1,125 @@
 import SwiftUI
 
-/// Graphite-style tray: a plain native menu, one line per PR.
+/// The tray: a plain native menu, one line per PR.
 struct TrayMenu: View {
     let store: Store
     private let maxRows = 5
 
     var body: some View {
+        #if !MAS
         if let tag = store.updateTag, let url = store.updateURL {
-            Button("Update available: \(tag) ↗") { NSWorkspace.shared.open(url) }
+            Button("Update available: \(tag)") { NSWorkspace.shared.open(url) }
             Divider()
         }
-        if let err = store.error {
-            Text("⚠ " + err.localizedDescription)
+        #endif
+        if store.demo {
+            Button("Demo mode: showing sample data. Turn off") { store.setDemo(false) }
             Divider()
         }
-        if store.showInbox {
-            InboxMenu(store: store)
+        if let notice = store.notice {
+            Label(notice, systemImage: "exclamationmark.triangle")
             Divider()
         }
-        ForEach(SectionID.allCases.filter(store.isVisible)) { id in
-            let data = store.snapshot.data(id)
-            Section("\(id.title) (\(data.count))") {
-                ForEach(data.prs.prefix(maxRows)) { pr in
-                    Button { NSWorkspace.shared.open(pr.url) } label: { PRLabel(pr: pr, avatar: pr.avatarURL.flatMap { store.avatars[$0] }) }
+        if store.isSignedOut {
+            // First run: the one thing to do comes first, not under seven empty sections.
+            Button("Sign in with GitHub…") { store.signIn() }
+            Text("See your pull requests and review requests here.")
+            Button("Try it with sample data") { store.setDemo(true) }
+            Divider()
+        } else {
+            if let err = store.error {
+                Label(err.userMessage, systemImage: "exclamationmark.triangle")
+                if err.needsSignIn { Button("Sign in again…") { store.signIn() } }
+                Divider()
+            }
+            if !store.hasLoaded {
+                Text("Loading pull requests…")
+                Divider()
+            } else {
+                if store.showInbox {
+                    InboxMenu(store: store)
+                    Divider()
                 }
-                if data.count > maxRows, let url = id.seeAllURL(owners: store.parsedOwners) {
-                    Button("See all ↗") { NSWorkspace.shared.open(url) }
+                ForEach(SectionID.allCases.filter(store.isVisible)) { id in
+                    let data = store.snapshot.data(id)
+                    Section("\(id.title) (\(data.count))") {
+                        ForEach(data.prs.prefix(maxRows)) { pr in
+                            Button { NSWorkspace.shared.open(pr.url) } label: {
+                                PRLabel(pr: pr, showAuthor: id.showsAuthor, avatar: pr.avatarURL.flatMap { store.avatars[$0] })
+                            }
+                        }
+                        if data.count > maxRows, let url = id.seeAllURL(owners: store.parsedOwners) {
+                            Button("See all on GitHub") { NSWorkspace.shared.open(url) }
+                        }
+                    }
+                    Divider()
+                }
+                if store.looksEmptyForOrg, let url = URL(string: "https://github.com/settings/applications") {
+                    Button("Missing organization PRs? Approve PRTray on GitHub") { NSWorkspace.shared.open(url) }
+                    Divider()
                 }
             }
-            Divider()
-        }
-        Button("Refresh") { Task { await store.refresh() } }.disabled(store.isLoading)
-        Menu("Sections to display") {
-            ForEach(SectionID.allCases) { id in
-                Toggle(id.title, isOn: Binding(get: { store.isVisible(id) }, set: { _ in store.toggle(id) }))
-            }
-            Toggle("Inbox (GitHub notifications)", isOn: Binding(get: { store.showInbox }, set: { store.showInbox = $0; Task { await store.refresh(force: true) } }))
-            Divider()
-            Toggle("Notifications", isOn: Binding(get: { store.notificationsOn }, set: { store.notificationsOn = $0 }))
-            Toggle("Launch at login", isOn: Binding(get: { store.launchAtLogin }, set: { store.launchAtLogin = $0 }))
-            Divider()
-            Menu("Poll every \(store.pollMinutes) min") {
-                ForEach([1, 3, 5, 10, 15], id: \.self) { m in
-                    Toggle("\(m) min", isOn: Binding(get: { store.pollMinutes == m }, set: { _ in store.pollMinutes = m }))
+            Button(store.isLoading ? "Refreshing…" : "Refresh") { Task { await store.refresh() } }.disabled(store.isLoading)
+            if !store.demo, let updated = RowText.updated(store.lastRefreshed) { Text(updated) }
+            Menu("Sections to display") {
+                ForEach(SectionID.allCases) { id in
+                    Toggle(id.title, isOn: Binding(get: { store.isVisible(id) }, set: { _ in store.toggle(id) }))
                 }
+                Divider()
+                Toggle("Inbox (GitHub notifications)", isOn: Binding(get: { store.showInbox }, set: { store.setShowInbox($0) }))
             }
-            Divider()
-            Toggle("Demo mode (fake data)", isOn: Binding(get: { store.demo }, set: { store.demo = $0; Task { await store.refresh(force: true) } }))
-            Button("Send test notification") { store.sendTestNotification() }
         }
+        PreferencesMenu(store: store)
         Button("Settings…") { store.showSettings() }
-        Button("Open GitHub ↗") { NSWorkspace.shared.open(URL(string: "https://github.com/pulls")!) }
+        Button("Open GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/pulls")!) }
         Divider()
         if store.hasKeychainToken {
             Button("Sign out" + (store.signedInLogin.map { " (@\($0))" } ?? "")) { store.signOut() }
-        } else {
+        } else if !store.isSignedOut {
             if store.usingGH { Text("Signed in via gh" + (store.ghLogin.map { " (@\($0))" } ?? "")) }
             Button("Sign in with GitHub…") { store.signIn() }
         }
-        Text("Shortcut to open tray  ⌥⌘G")
+        if store.hotKeyOn && store.hotKeyActive { Text("Shortcut to open tray  ⌥⌘G") }
         Button("Quit PRTray") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+    }
+}
+
+/// Everything that is a preference and not a section: it used to hide under "Sections to display".
+struct PreferencesMenu: View {
+    let store: Store
+
+    var body: some View {
+        Menu("Preferences") {
+            Toggle("Notifications", isOn: Binding(get: { store.notificationsOn }, set: { store.notificationsOn = $0 }))
+            if store.notificationsOn && store.notificationsDenied {
+                Button("Notifications are blocked. Open System Settings…") { store.openNotificationSettings() }
+            }
+            Button("Send test notification") { store.sendTestNotification() }
+            Divider()
+            Toggle("Launch at login", isOn: Binding(get: { store.launchAtLogin }, set: { store.launchAtLogin = $0 }))
+            Toggle("Global shortcut ⌥⌘G", isOn: Binding(get: { store.hotKeyOn }, set: { store.hotKeyOn = $0 }))
+            if store.hotKeyOn && !store.hotKeyActive {
+                Text("⌥⌘G is in use by another app")
+            }
+            Divider()
+            Picker("Refresh every", selection: Binding(get: { store.pollMinutes }, set: { store.pollMinutes = $0 })) {
+                ForEach(Store.pollChoices(including: store.pollMinutes), id: \.self) { m in
+                    Text("\(m) min").tag(m)
+                }
+            }
+            Divider()
+            Toggle("Demo mode (sample data)", isOn: Binding(get: { store.demo }, set: { store.setDemo($0) }))
+        }
     }
 }
 
 struct PRLabel: View {
     let pr: PR
+    let showAuthor: Bool
     let avatar: NSImage?
 
-    private var text: String {
-        let t = "#" + String(pr.number) + ": " + pr.title
-        return t.count > 56 ? String(t.prefix(55)) + "…" : t
-    }
-
     var body: some View {
+        let text = RowText.pr(pr, showAuthor: showAuthor)
         if let avatar {
             Label { Text(verbatim: text) } icon: { Image(nsImage: avatar) }
         } else {
@@ -86,19 +133,10 @@ struct InboxMenu: View {
     let store: Store
     private let maxPerDay = 15
 
-    private var heading: String {
-        let unread = store.inboxUnread
-        let mentions = store.inboxUnreadMentions
-        var t = "Inbox"
-        if unread > 0 { t += " — \(unread) unread" }
-        if mentions > 0 { t += ", \(mentions) @" }
-        return t
-    }
-
     var body: some View {
-        Menu(heading) {
+        Menu(RowText.inboxHeading(unread: store.inboxUnread, mentions: store.inboxUnreadMentions)) {
             if let err = store.inboxError {
-                Text("⚠ " + err.localizedDescription)
+                Label(err.userMessage, systemImage: "exclamationmark.triangle")
                 Divider()
             }
             let days = store.inboxDays
@@ -108,12 +146,12 @@ struct InboxMenu: View {
             ForEach(days) { day in
                 Section(day.title) {
                     ForEach(day.items.prefix(maxPerDay)) { item in
-                        Button { store.open(item) } label: { Text(verbatim: InboxMenu.label(item)) }
+                        Button { store.open(item) } label: { Text(verbatim: RowText.inbox(item)) }
                     }
                     if day.items.count > maxPerDay {
                         Menu("\(day.items.count - maxPerDay) more") {
                             ForEach(day.items.dropFirst(maxPerDay)) { item in
-                                Button { store.open(item) } label: { Text(verbatim: InboxMenu.label(item)) }
+                                Button { store.open(item) } label: { Text(verbatim: RowText.inbox(item)) }
                             }
                         }
                     }
@@ -122,25 +160,11 @@ struct InboxMenu: View {
             Divider()
             Toggle("People only (hide bots, CI and your own activity)", isOn: Binding(get: { store.peopleOnly }, set: { store.setPeopleOnly($0) }))
             Toggle("Mentions only", isOn: Binding(get: { store.mentionsOnly }, set: { store.mentionsOnly = $0 }))
-            Button("Mark all as read") { store.markAllRead() }.disabled(store.inboxUnread == 0)
-            Button("Open github.com/notifications ↗") { NSWorkspace.shared.open(URL(string: "https://github.com/notifications")!) }
+            Divider()
+            // Only what is listed above: threads PRTray hides keep their state on GitHub.
+            Button(store.shownUnread > 0 ? "Mark these \(store.shownUnread) as read" : "Mark as read") { store.markShownRead() }
+                .disabled(store.shownUnread == 0)
+            Button("Open github.com/notifications") { NSWorkspace.shared.open(URL(string: "https://github.com/notifications")!) }
         }
-    }
-
-    /// "● @ api #482: Add retry with backoff… · mentioned you · octocat · 2h"
-    static func label(_ item: InboxItem) -> String {
-        let dot = item.unread ? "● " : "    "
-        let at = item.isMention ? "@ " : ""
-        var t = item.shortRepo + (item.number.map { " #\($0)" } ?? "") + ": " + item.title
-        if t.count > 52 { t = String(t.prefix(51)) + "…" }
-        let who = item.actor.map { " · " + $0 } ?? ""
-        return dot + at + t + " · " + item.reasonLabel + who + " · " + age(item.updatedAt)
-    }
-
-    static func age(_ d: Date, now: Date = Date()) -> String {
-        let s = max(0, now.timeIntervalSince(d))
-        if s < 3600 { return "\(max(1, Int(s / 60)))m" }
-        if s < 86400 { return "\(Int(s / 3600))h" }
-        return "\(Int(s / 86400))d"
     }
 }

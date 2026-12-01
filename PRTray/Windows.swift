@@ -6,10 +6,16 @@ import AppKit
 enum Windows {
     private static var open: [String: NSWindow] = [:]
 
+    static func isOpen(_ key: String) -> Bool { open[key] != nil }
+
+    static func focus(_ key: String) {
+        open[key]?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     static func show<V: View>(_ key: String, title: String, onClose: (() -> Void)? = nil, @ViewBuilder _ content: () -> V) {
-        if let w = open[key] {
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        if open[key] != nil {
+            focus(key)
             return
         }
         let w = NSWindow(contentViewController: NSHostingController(rootView: content()))
@@ -34,34 +40,48 @@ enum Windows {
 
 struct SignInView: View {
     let flow: DeviceFlow
+    @State private var copied = false
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "arrow.triangle.pull").font(.system(size: 28))
+            Image(systemName: "arrow.triangle.pull").font(.system(size: 28)).accessibilityHidden(true)
             Text("Sign in to GitHub").font(.headline)
             switch flow.phase {
             case .starting:
                 ProgressView().controlSize(.small)
                 Text("Requesting a code…").foregroundStyle(.secondary)
-            case .waiting, .done:
+            case .waiting:
                 Text("Enter this code on github.com to authorize PRTray:")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Text(flow.userCode)
                     .font(.system(size: 30, weight: .semibold, design: .monospaced))
                     .textSelection(.enabled)
-                Button("Copy code & open github.com/login/device") {
+                    // Read letter by letter, not as one word.
+                    .accessibilityLabel("Code: " + flow.userCode.map(String.init).joined(separator: " "))
+                Button(copied ? "Copied. Paste it on github.com" : "Copy code & open github.com/login/device") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(flow.userCode, forType: .string)
                     NSWorkspace.shared.open(flow.verificationURL)
+                    copied = true
                 }
                 .keyboardShortcut(.defaultAction)
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Waiting for authorization…").foregroundStyle(.secondary)
                 }
+                Text("PRTray asks for the repo and read:org scopes so it can list pull requests and notifications in private repos. It only reads them, and marks notifications as read when you ask. Your token stays in the macOS Keychain. The code expires in 15 minutes.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            case .done:
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 24)).foregroundStyle(.green).accessibilityHidden(true)
+                Text("Signed in. Loading your pull requests…").foregroundStyle(.secondary)
             case .failed(let msg):
                 Text(msg).foregroundStyle(.red).multilineTextAlignment(.center)
-                Button("Try again") { flow.start() }
+                    .fixedSize(horizontal: false, vertical: true)
+                if flow.canRetry { Button("Try again") { copied = false; flow.start() } }
+            }
+            if flow.phase != .done {
+                Button("Cancel") { Windows.close("signin") }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(24)
@@ -74,6 +94,9 @@ struct SettingsView: View {
     @State private var text = ""
     @State private var owners = ""
 
+    private var pinnedResult: Filters.Result { Filters.pinned(text) }
+    private var ownersResult: Filters.Result { Filters.owners(owners) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Pinned repos").font(.headline)
@@ -82,15 +105,19 @@ struct SettingsView: View {
             TextField("acme/web, acme/api", text: $text, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(2...4)
+            feedback(pinnedResult, one: "repo pinned", many: "repos pinned", empty: "No repos pinned", hint: "use owner/name")
             Text("Only these owners (optional)").font(.headline).padding(.top, 6)
             Text("Comma-separated users or organizations. Leave empty to show PRs from every repo.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextField("acme, octocat", text: $owners).textFieldStyle(.roundedBorder)
+            feedback(ownersResult, one: "owner", many: "owners", empty: "Showing every owner", hint: "use a user or organization name")
             HStack {
                 Spacer()
+                Button("Cancel") { Windows.close("settings") }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    store.ownersFilter = owners
-                    store.pinnedRepos = text
+                    // Save the cleaned-up lists, so what is stored is what is used.
+                    store.saveFilters(pinned: pinnedResult.kept.joined(separator: ", "),
+                                      owners: ownersResult.kept.joined(separator: ", "))
                     Windows.close("settings")
                 }
                 .keyboardShortcut(.defaultAction)
@@ -99,5 +126,17 @@ struct SettingsView: View {
         .padding(20)
         .frame(width: 400)
         .onAppear { text = store.pinnedRepos; owners = store.ownersFilter }
+    }
+
+    /// What will be saved, and what will be dropped and why, instead of dropping it silently.
+    @ViewBuilder
+    private func feedback(_ r: Filters.Result, one: String, many: String, empty: String, hint: String) -> some View {
+        Text(RowText.filterSummary(r, one: one, many: many, empty: empty))
+            .font(.caption).foregroundStyle(.secondary)
+        if !r.skipped.isEmpty {
+            Text("Skipped: " + r.skipped.joined(separator: ", ") + " (\(hint))")
+                .font(.caption).foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

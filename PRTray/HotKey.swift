@@ -4,15 +4,33 @@ import Carbon.HIToolbox
 /// Global ⌥⌘G that opens the menu-bar tray by clicking the status item.
 enum HotKey {
     private static var ref: EventHotKeyRef?
+    private static var handlerInstalled = false
 
-    static func register() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { HotKey.openTray() }
-            return noErr
-        }, 1, &spec, nil, nil)
+    /// True while the shortcut is registered with the system. Registration fails when another
+    /// app already owns the combination.
+    static var isActive: Bool { ref != nil }
+
+    @discardableResult
+    static func register() -> Bool {
+        if ref != nil { return true }
+        if !handlerInstalled {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+                DispatchQueue.main.async { HotKey.openTray() }
+                return noErr
+            }, 1, &spec, nil, nil)
+            handlerInstalled = true
+        }
         let id = EventHotKeyID(signature: OSType(0x50525452), id: 1)  // 'PRTR'
-        RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &ref)
+        var new: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &new)
+        ref = status == noErr ? new : nil
+        return ref != nil
+    }
+
+    static func unregister() {
+        if let ref { UnregisterEventHotKey(ref) }
+        ref = nil
     }
 
     static func openTray() {

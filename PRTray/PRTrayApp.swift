@@ -5,7 +5,6 @@ struct PRTrayApp: App {
     @State private var store = Store()
 
     init() {
-        HotKey.register()
         // Used for README screenshots: opens the tray shortly after launch.
         if CommandLine.arguments.contains("-openTray") {
             DispatchQueue.main.asyncAfter(deadline: .now() + (Demo.launchFlag ? 2 : 10)) { HotKey.openTray() }
@@ -17,8 +16,9 @@ struct PRTrayApp: App {
             TrayMenu(store: store)
         } label: {
             Image("MenuBarIcon")
-            if store.snapshot.attentionCount > 0 {
-                Text("\(store.snapshot.attentionCount)")
+                .accessibilityLabel(store.menuBarAccessibility)
+            if let badge = store.menuBarBadge {
+                Text(badge)
             }
         }
         .menuBarExtraStyle(.menu)

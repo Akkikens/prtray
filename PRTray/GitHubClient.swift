@@ -1,12 +1,14 @@
 import Foundation
 
 /// Talks to the GitHub GraphQL API. The token comes from the Keychain (OAuth) or `gh auth token` and is never logged.
+///
+/// Main-actor isolated: refreshes can overlap (timer, settings, sign in/out), and the token and
+/// commenter caches must not be touched from two threads. Network waits still run off the main thread.
+@MainActor
 final class GitHubClient {
     private var token: String?
 
     enum TokenSource { case keychain, gh }
-    var pinned: Set<String> = []
-    var owners: [String] = []
 
     func resetToken() { token = nil; source = nil }
     private var source: TokenSource?
@@ -17,8 +19,22 @@ final class GitHubClient {
     private func resolveToken() async -> String? {
         if let token { return token }
         if let t = Keychain.read() { token = t; source = .keychain; return t }
-        if let t = await Task.detached(operation: { GHCLI.token() }).value { token = t; source = .gh; return t }
+        #if !MAS
+        if let t = await Task.detached(operation: { GHCLI.token() }).value {
+            // Sign in may have finished while gh was running; the Keychain token wins.
+            if let token { return token }
+            token = t; source = .gh; return t
+        }
+        #endif
         return nil
+    }
+
+    /// A 401 only invalidates the token that was actually sent. A slow request made with an old
+    /// token must not delete the token of an account the user signed in to since.
+    private func rejected(_ used: String) {
+        guard used == token else { return }
+        if source == .keychain, Keychain.read() == used { Keychain.delete() }
+        token = nil; source = nil
     }
 
     /// Login of the authenticated user (for the "Sign out (@login)" row).
@@ -29,13 +45,6 @@ final class GitHubClient {
         req.setValue("PRTray", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["login"] as? String
-    }
-
-    /// Rolling 7 days, UTC timestamp (matches Graphite's count).
-    static var mergedSince: String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f.string(from: Date().addingTimeInterval(-7 * 24 * 3600))
     }
 
     // Heavy fragment, only used for the viewer's own PRs.
@@ -71,7 +80,7 @@ final class GitHubClient {
     /// - Waiting for reviewers: my open non-draft PRs that are neither approved nor returned.
     /// - Waiting for author: others' open PRs I reviewed (any state), minus the ones needing my review.
     /// - Merging: open PRs with the Merge Queue label plus PRs involving me merged in the last 7 days.
-    func fetchSnapshot() async throws -> Snapshot {
+    func fetchSnapshot(owners: [String], pinned: Set<String>) async throws -> Snapshot {
         // Keep requests light: big pages with heavy fields make GitHub answer 502.
         var parts = ["query {"]
         let ownerQ = owners.map { " user:\($0)" }.joined()
@@ -91,7 +100,7 @@ final class GitHubClient {
         func result(_ key: String) -> (count: Int, prs: [PR]) {
             let r = data[key] as? [String: Any]
             let nodes = (r?["nodes"] as? [[String: Any]]) ?? []
-            return (r?["issueCount"] as? Int ?? 0, nodes.compactMap(Self.parse))
+            return (r?["issueCount"] as? Int ?? 0, nodes.compactMap(Parse.pr))
         }
 
         // My own open PRs, paged.
@@ -102,13 +111,13 @@ final class GitHubClient {
             let q = "query { mine: search(query: \"\(Self.esc("is:pr is:open author:@me archived:false sort:updated-desc" + ownerQ))\", type: ISSUE, first: 40\(after)) { pageInfo { hasNextPage endCursor } nodes { ...F } } }\n" + Self.fragment
             let j = try await graphQL(q)
             let m = (j["data"] as? [String: Any])?["mine"] as? [String: Any]
-            mine += ((m?["nodes"] as? [[String: Any]]) ?? []).compactMap(Self.parse)
+            mine += ((m?["nodes"] as? [[String: Any]]) ?? []).compactMap(Parse.pr)
             let info = m?["pageInfo"] as? [String: Any]
             guard info?["hasNextPage"] as? Bool == true, let c = info?["endCursor"] as? String else { break }
             cursor = c
         }
 
-        let sort = { (prs: [PR]) in Self.sorted(prs, pinned: self.pinned) }
+        let sort = { (prs: [PR]) in Parse.sorted(prs, pinned: pinned) }
         let reviewR = result("review")
         let askedIDs = Set(reviewR.prs.map(\.id))
         let nonDraft = mine.filter { !$0.isDraft }
@@ -158,7 +167,7 @@ final class GitHubClient {
     /// Notification threads updated in the last `days` days, read and unread, newest first.
     /// Only reasons in `InboxItem.involving` are kept: watching and CI noise is dropped.
     /// With `peopleOnly`, threads that only moved because of a bot, CI, a label or your own activity are dropped too.
-    func fetchInbox(days: Int = 7, peopleOnly: Bool = false) async throws -> [InboxItem] {
+    func fetchInbox(days: Int = 7, peopleOnly: Bool = false, owners: [String] = []) async throws -> [InboxItem] {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         let sinceDate = Date().addingTimeInterval(-Double(days) * 24 * 3600)
@@ -169,10 +178,10 @@ final class GitHubClient {
             guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 throw LoadError.api("unreadable notifications")
             }
-            out += arr.compactMap(Self.parseNotification)
+            out += arr.compactMap(Parse.notification)
             if arr.count < 50 { break }
         }
-        let owners = Set(self.owners)
+        let owners = Set(owners)
         out = out
             .filter { InboxItem.involving.contains($0.reason) }
             .filter { owners.isEmpty || owners.contains(String($0.repo.split(separator: "/").first ?? "").lowercased()) }
@@ -183,6 +192,11 @@ final class GitHubClient {
     struct Commenter { let login: String; let isBot: Bool; let at: Date }
     /// Keyed by latest-comment URL. A new comment gets a new URL, so entries never go stale.
     private var commenters: [String: Commenter] = [:]
+    /// Lookups that failed (deleted comment, SSO-protected repo, a subject with no author), and when.
+    /// Without this every such thread was requested again on each poll.
+    private var failedLookups: [String: Date] = [:]
+    private static let retryFailedAfter: TimeInterval = 30 * 60
+    private static let maxConcurrentLookups = 8
     private var viewer: String?
 
     /// GitHub's `reason` says why you are subscribed, not what just happened: an issue you were
@@ -193,10 +207,19 @@ final class GitHubClient {
     private func keepPeople(_ items: [InboxItem], since: Date) async -> [InboxItem] {
         guard let token = await resolveToken() else { return items }
         if viewer == nil { viewer = await fetchLogin(token: token) }
-        let missing = Set(items.compactMap(\.commentURL)).subtracting(commenters.keys)
-        await withTaskGroup(of: (String, Commenter?).self) { group in
-            for u in missing { group.addTask { (u, await Self.commenter(u, token: token)) } }
-            for await (u, c) in group { if let c { commenters[u] = c } }
+        let now = Date()
+        failedLookups = failedLookups.filter { now.timeIntervalSince($0.value) < Self.retryFailedAfter }
+        let missing = Array(Set(items.compactMap(\.commentURL)).subtracting(commenters.keys).subtracting(failedLookups.keys))
+        // A few at a time: 200 requests at once trips GitHub's secondary rate limit.
+        for start in stride(from: 0, to: missing.count, by: Self.maxConcurrentLookups) {
+            if Task.isCancelled { break }
+            let batch = missing[start..<min(start + Self.maxConcurrentLookups, missing.count)]
+            await withTaskGroup(of: (String, Commenter?).self) { group in
+                for u in batch { group.addTask { (u, await Self.commenter(u, token: token)) } }
+                for await (u, c) in group {
+                    if let c { commenters[u] = c } else if !Task.isCancelled { failedLookups[u] = now }
+                }
+            }
         }
         let me = viewer?.lowercased()
         return items.compactMap { item in
@@ -218,7 +241,7 @@ final class GitHubClient {
         }
     }
 
-    private static func commenter(_ api: String, token: String) async -> Commenter? {
+    nonisolated private static func commenter(_ api: String, token: String) async -> Commenter? {
         guard let url = URL(string: api) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -229,49 +252,30 @@ final class GitHubClient {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let user = obj["user"] as? [String: Any],
               let login = user["login"] as? String,
-              let at = (obj["created_at"] as? String).flatMap({ iso.date(from: $0) })
+              let at = (obj["created_at"] as? String).flatMap({ Parse.iso.date(from: $0) })
         else { return nil }
         return Commenter(login: login, isBot: user["type"] as? String == "Bot" || login.hasSuffix("[bot]"), at: at)
     }
 
-    /// Marks one thread read on GitHub. Failures are ignored: the next poll shows the truth.
-    func markRead(_ threadID: String) async {
-        _ = try? await rest("notifications/threads/\(threadID)", method: "PATCH")
+    /// Marks one thread read on GitHub. Returns false when the request failed.
+    @discardableResult
+    func markRead(_ threadID: String) async -> Bool {
+        (try? await rest("notifications/threads/\(threadID)", method: "PATCH")) != nil
     }
 
-    /// Marks everything up to now read.
-    func markAllRead() async {
-        _ = try? await rest("notifications", method: "PUT", body: ["read": true])
-    }
-
-    private static func parseNotification(_ n: [String: Any]) -> InboxItem? {
-        guard let id = n["id"] as? String,
-              let reason = n["reason"] as? String,
-              let subject = n["subject"] as? [String: Any],
-              let title = subject["title"] as? String,
-              let repoObj = n["repository"] as? [String: Any],
-              let repo = repoObj["full_name"] as? String,
-              let updated = (n["updated_at"] as? String).flatMap({ iso.date(from: $0) })
-        else { return nil }
-        let type = subject["type"] as? String ?? ""
-        let apiURL = subject["url"] as? String
-        let number = apiURL.flatMap { Int($0.split(separator: "/").last ?? "") }
-        return InboxItem(id: id, reason: reason, title: title, repo: repo, number: number, type: type,
-                         url: htmlURL(apiURL, repo: repo, type: type, number: number),
-                         updatedAt: updated, unread: n["unread"] as? Bool ?? false,
-                         commentURL: subject["latest_comment_url"] as? String ?? apiURL)
-    }
-
-    /// The API gives api.github.com subject URLs; map them to the page a person opens.
-    static func htmlURL(_ api: String?, repo: String, type: String, number: Int?) -> URL {
-        let base = "https://github.com/\(repo)"
-        switch (type, number) {
-        case ("PullRequest", let n?): return URL(string: "\(base)/pull/\(n)")!
-        case ("Issue", let n?): return URL(string: "\(base)/issues/\(n)")!
-        case ("Discussion", let n?): return URL(string: "\(base)/discussions/\(n)")!
-        case ("Release", _): return URL(string: "\(base)/releases")!
-        default: return URL(string: base)!
+    /// Marks exactly these threads read, a few at a time, and returns the ids that failed.
+    /// There is deliberately no "mark everything read" call: `PUT /notifications` also clears
+    /// threads the Inbox never showed (watching, CI, older than a week, other owners).
+    func markRead(_ threadIDs: [String]) async -> Set<String> {
+        var failed: Set<String> = []
+        for start in stride(from: 0, to: threadIDs.count, by: Self.maxConcurrentLookups) {
+            let batch = threadIDs[start..<min(start + Self.maxConcurrentLookups, threadIDs.count)]
+            await withTaskGroup(of: (String, Bool).self) { group in
+                for id in batch { group.addTask { (id, await self.markRead(id)) } }
+                for await (id, ok) in group where !ok { failed.insert(id) }
+            }
         }
+        return failed
     }
 
     // MARK: - Internals
@@ -295,8 +299,7 @@ final class GitHubClient {
         catch { throw LoadError.offline(error.localizedDescription) }
         guard let http = resp as? HTTPURLResponse else { throw LoadError.api("no response") }
         if http.statusCode == 401 {
-            if source == .keychain { Keychain.delete() }
-            self.token = nil; self.source = nil
+            rejected(token)
             throw LoadError.unauthorized
         }
         if http.statusCode >= 400 {
@@ -319,8 +322,7 @@ final class GitHubClient {
         catch { throw LoadError.offline(error.localizedDescription) }
         if let http = resp as? HTTPURLResponse {
             if http.statusCode == 401 {
-                if source == .keychain { Keychain.delete() }
-                self.token = nil; self.source = nil
+                rejected(token)
                 throw LoadError.unauthorized
             }
             if http.statusCode >= 400 {
@@ -337,62 +339,5 @@ final class GitHubClient {
             throw LoadError.api(msg)
         }
         return json
-    }
-
-    private static let iso: ISO8601DateFormatter = ISO8601DateFormatter()
-
-    private static func parse(_ n: [String: Any]) -> PR? {
-        guard let id = n["id"] as? String,
-              let number = n["number"] as? Int,
-              let title = n["title"] as? String,
-              let urlStr = n["url"] as? String, let url = URL(string: urlStr),
-              let repo = (n["repository"] as? [String: Any])?["nameWithOwner"] as? String
-        else { return nil }
-        let author = n["author"] as? [String: Any]
-        let labels = (((n["labels"] as? [String: Any])?["nodes"]) as? [[String: Any]] ?? [])
-            .compactMap { $0["name"] as? String }
-        let commitNodes = (((n["commits"] as? [String: Any])?["nodes"]) as? [[String: Any]] ?? []).compactMap { $0["commit"] as? [String: Any] }
-        let rollup = commitNodes.last?["statusCheckRollup"] as? [String: Any]   // newest commit
-        let commits = commitNodes.compactMap { c -> ReturnedRule.Commit? in
-            guard let at = (c["committedDate"] as? String).flatMap({ iso.date(from: $0) }) else { return nil }
-            return ReturnedRule.Commit(at: at, parents: (c["parents"] as? [String: Any])?["totalCount"] as? Int ?? 1)
-        }
-        let authorLogin = author?["login"] as? String ?? "ghost"
-        let reviews = (((n["reviews"] as? [String: Any])?["nodes"]) as? [[String: Any]] ?? []).compactMap { r -> ReturnedRule.Review? in
-            guard let state = r["state"] as? String,
-                  let at = (r["submittedAt"] as? String).flatMap({ iso.date(from: $0) }),
-                  let a = r["author"] as? [String: Any], let login = a["login"] as? String else { return nil }
-            return ReturnedRule.Review(author: login, isBot: a["__typename"] as? String == "Bot" || login.hasSuffix("[bot]"),
-                                       state: state, at: at)
-        }
-        let pending = (n["reviewRequests"] as? [String: Any])?["totalCount"] as? Int ?? 0
-        let ci: CIState
-        switch rollup?["state"] as? String {
-        case "SUCCESS": ci = .success
-        case "FAILURE", "ERROR": ci = .failure
-        case "PENDING", "EXPECTED": ci = .pending
-        default: ci = .none
-        }
-        return PR(id: id, number: number, title: title, url: url, repo: repo,
-                  isDraft: n["isDraft"] as? Bool ?? false,
-                  updatedAt: (n["updatedAt"] as? String).flatMap { iso.date(from: $0) } ?? .distantPast,
-                  conflicting: (n["mergeable"] as? String) == "CONFLICTING",
-                  reviewDecision: n["reviewDecision"] as? String,
-                  ci: ci,
-                  author: authorLogin,
-                  avatarURL: (author?["avatarUrl"] as? String).flatMap { URL(string: $0) },
-                  labels: labels,
-                  viewerReview: (n["viewerLatestReview"] as? [String: Any])?["state"] as? String,
-                  returnedAt: ReturnedRule.returnedAt(reviews: reviews, prAuthor: authorLogin),
-                  lastCommitAt: ReturnedRule.lastCommitAt(commits), pendingRequests: pending)
-    }
-
-    /// Pinned repos first, then most recently updated.
-    static func sorted(_ prs: [PR], pinned: Set<String>) -> [PR] {
-        prs.sorted {
-            let a = pinned.contains($0.repo.lowercased()), b = pinned.contains($1.repo.lowercased())
-            if a != b { return a }
-            return $0.updatedAt > $1.updatedAt
-        }
     }
 }

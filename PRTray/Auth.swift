@@ -36,7 +36,9 @@ enum Keychain {
     static func delete() { SecItemDelete(query as CFDictionary) }
 }
 
+#if !MAS
 /// Reads `gh auth token` (developer fallback when there is no Keychain token).
+/// Compiled out of a sandboxed Mac App Store build, which cannot launch other tools.
 enum GHCLI {
     static func token() -> String? {
         let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/env"]
@@ -58,6 +60,7 @@ enum GHCLI {
         return nil
     }
 }
+#endif
 
 enum DeviceFlowError: LocalizedError {
     case notConfigured, expired, denied, network(String), server(String)
@@ -79,6 +82,8 @@ final class DeviceFlow {
     enum Phase: Equatable { case starting, waiting, done, failed(String) }
 
     var phase: Phase = .starting
+    /// False when trying again cannot help (a build with no client ID).
+    var canRetry = true
     var userCode = ""
     var verificationURL = URL(string: "https://github.com/login/device")!
 
@@ -93,11 +98,15 @@ final class DeviceFlow {
 
     func start() {
         cancel()
+        canRetry = true
         phase = .starting
         task = Task { await run() }
     }
 
     func cancel() { task?.cancel(); task = nil }
+
+    /// Shown in the sign-in window when the token arrived but could not be stored.
+    func fail(_ message: String) { phase = .failed(message) }
 
     private func run() async {
         do {
@@ -135,6 +144,7 @@ final class DeviceFlow {
             }
         } catch is CancellationError {
         } catch {
+            if case DeviceFlowError.notConfigured = error { canRetry = false }
             phase = .failed(error.localizedDescription)
         }
     }

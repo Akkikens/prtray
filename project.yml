@@ -36,7 +36,7 @@ targets:
   PRTrayTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [PRTrayTests, PRTray/ReturnedRule.swift]
+    sources: [PRTrayTests, PRTray/ReturnedRule.swift, PRTray/Model.swift, PRTray/Logic.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.akkikens.prtray.tests

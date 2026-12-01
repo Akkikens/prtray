@@ -66,7 +66,7 @@ enum Demo {
     static func inbox() -> [InboxItem] {
         func item(_ id: String, _ reason: String, _ title: String, _ repo: String, _ n: Int, _ type: String = "PullRequest", ago: Double, unread: Bool = true, by actor: String? = nil) -> InboxItem {
             InboxItem(id: id, reason: reason, title: title, repo: repo, number: n, type: type,
-                      url: GitHubClient.htmlURL(nil, repo: repo, type: type, number: n),
+                      url: Parse.htmlURL(nil, repo: repo, type: type, number: n),
                       updatedAt: Date().addingTimeInterval(-ago), unread: unread, actor: actor)
         }
         return [
